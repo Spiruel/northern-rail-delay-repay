@@ -1,0 +1,15 @@
+.DS_Store
+*.log
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.csv
+*.sqlite
+*.db
+credentials*
+token*
+*.env
+.tempmediaStorage/
+node_modules/
+.venv/
