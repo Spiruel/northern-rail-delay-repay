@@ -15,7 +15,10 @@ Compatible with **Google Antigravity**, **Claude Code**, **Codex**, and modern A
 - **Automated Email Scanning:** Searches the active email session for Northern Railway booking receipts and companion e-ticket delivery emails.
 - **Guest Mode (Isolated Ephemeral Sessions):** Run claims temporarily for someone else using an isolated disposable Chrome profile on port `9223` (optional `--incognito`) with password saving disabled, isolated PDF downloads, manual login pause, and full teardown on completion.
 - **Companion E-Ticket Extraction:** Locates and downloads the actual barcoded `.pdf` e-tickets (avoiding the common issue of only grabbing booking confirmations).
-- **Historical Punctuality Audit:** Cross-references booked journeys with historical train performance databases (Realtime Trains / Darwin) to detect cancellations and delays of 15+ minutes.
+- **Historical Punctuality Audit:** Looks up each leg's actual arrival on [Recent Train Times](https://www.recenttraintimes.co.uk) over plain HTTP (no browser). It covers the whole 28-day window, unlike Realtime Trains' free tier, which only goes back about a week.
+- **Duplicate-Claim Guard:** Reads the portal's full claim history (Approved, Cancelled, In Progress and Unsuccessful, across every page) and skips any leg that has already been claimed.
+- **Token-Efficient Extractors:** Bookings, claim history and train times each come back from one call as compact JSON, instead of the agent reading whole inboxes and pages.
+- **Quiet Background Operation:** The guest browser can stay minimised while the agent works; nothing brings it to the front.
 - **Statutory 28-Day Enforcement:** Automatically calculates claim validity against Northern's strict 28-day portal window and flags older journeys for discretionary support claims.
 - **Form Automation with Safety Guardrails:** Navigates to Northern's Delay Repay portal, verifies the logged-in account, enters journey details using an interchange-safe fallback, uploads matching e-ticket PDFs, confirms payout preferences, and **strictly pauses at the final Review screen** before submission for user authorization.
 
@@ -84,19 +87,19 @@ ln -s /path/to/northern-rail-delay-repay ~/.gemini/config/skills/northern-delay-
 **Google Antigravity (Global):**
 ```bash
 mkdir -p ~/.gemini/config/skills/northern-delay-repay
-cp -r SKILL.md scripts ~/.gemini/config/skills/northern-delay-repay/
+cp -r SKILL.md scripts reference ~/.gemini/config/skills/northern-delay-repay/
 ```
 
 **Google Antigravity (Project-Level):**
 ```bash
 mkdir -p .agents/skills/northern-delay-repay
-cp -r SKILL.md scripts .agents/skills/northern-delay-repay/
+cp -r SKILL.md scripts reference .agents/skills/northern-delay-repay/
 ```
 
 **Claude Code:**
 ```bash
 mkdir -p ~/.claude/skills/northern-delay-repay
-cp -r SKILL.md scripts ~/.claude/skills/northern-delay-repay/
+cp -r SKILL.md scripts reference ~/.claude/skills/northern-delay-repay/
 ```
 
 ---
@@ -174,6 +177,20 @@ Guest Mode lets a friend or family member use your setup temporarily without sig
 # 3. After the guest clicks Submit on the Review screen(s), kill Chrome & wipe all data:
 ./scripts/guest-browser.sh cleanup /tmp/northern-guest-XXXXXX
 ```
+
+---
+
+## Repository Layout
+
+| Path | Purpose |
+| :--- | :--- |
+| `SKILL.md` | The runbook the agent follows. |
+| `scripts/guest-browser.sh` | Starts, inspects and wipes the isolated guest Chrome. |
+| `scripts/cdp.mjs` | Dependency-free CDP driver for the guest browser (Node ≥ 22). |
+| `scripts/extract/gmail-northern-bookings.js` | Runs in a Gmail tab and returns bookings with legs, fares, ticket numbers and PDF names as JSON. |
+| `scripts/extract/northern-claim-history.js` | Runs on the portal's claim-history page and returns every existing claim as JSON. |
+| `scripts/train-times.mjs` | Historical actual arrival times for a batch of legs (rate-limit aware). |
+| `reference/other-harnesses.md` | Notes for Antigravity, Codex and raw CDP setups. |
 
 ---
 

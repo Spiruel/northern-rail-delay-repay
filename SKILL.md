@@ -1,253 +1,153 @@
 ---
 name: northern-delay-repay
 description: >-
-  Audits train ticket receipts in email for Northern Rail journeys in the last X weeks,
-  cross-references them against historical delay and cancellation data, downloads the official
-  PDF e-tickets, and automatically populates the claims on Northern's Delay Repay portal
-  up to the final Review screen. Supports self mode and an isolated ephemeral --guest mode
-  for running temporarily on behalf of someone else. Compatible with Antigravity, Claude Code,
-  and agentic harnesses. Trigger with /northern-delay-repay or when asking to check and claim
-  Northern train delay compensation.
+  Audits Northern Rail e-ticket bookings in email for the last N weeks, checks each leg's actual
+  arrival against historical running data, skips anything already claimed, and fills eligible
+  Delay Repay claims on Northern's portal up to the final Review screen (never submits). Supports
+  self mode and an isolated, ephemeral --guest [--incognito] mode for running on someone else's
+  accounts. Trigger with /northern-delay-repay or when asked to check or claim Northern train
+  delay compensation.
 argument-hint: "[--guest] [--incognito] [weeks]"
 ---
 
-# Northern Rail Delay Repay Automation Skill
+# Northern Rail Delay Repay
 
-An agent-agnostic workflow for auditing Northern Railway ticket receipts, cross-referencing historical train performance records, downloading barcoded e-ticket PDFs, and populating Northern's Delay Repay portal up to the final review screen. Supports both your own browser session (**Self Mode**) and an isolated ephemeral browser session (**Guest Mode**) for running claims temporarily on behalf of someone else.
+Find Northern journeys in email → work out which legs were ≥15 min late → drop legs already claimed →
+fill the claim form up to **Review** and hand over for the human to press Submit.
 
----
-
-## Agent Harness Compatibility
-
-This skill is designed to run across multiple AI agent environments:
-
-| Harness | Browser Automation Method | Filesystem / Workspace |
-| :--- | :--- | :--- |
-| **Antigravity (AGY)** | `browser` subagent via CDP (`port 9222` self / `port 9223` guest) | Workspace root & `$HOME/Downloads` (`$GUEST_DIR/downloads` in guest mode) |
-| **Claude Code** | Self: Claude in Chrome tools (`mcp__claude-in-chrome__*`). Guest: bundled `scripts/cdp.mjs` driver on port `9223` (see below) | Workspace root & `$HOME/Downloads` (`$GUEST_DIR/downloads` in guest mode) |
-| **Codex / Other Agents** | Headless browser / CDP / Playwright tool | Workspace root & `$HOME/Downloads` (`$GUEST_DIR/downloads` in guest mode) |
-
----
+`SKILL_DIR` = this skill's directory (`~/.claude/skills/northern-delay-repay` in Claude Code).
+Other agent harnesses (Antigravity, Codex, raw CDP on port 9222): see `reference/other-harnesses.md`.
 
 ## Arguments
 
-Parse the invocation arguments (`$ARGUMENTS` in Claude Code) before doing anything else:
+Parse `$ARGUMENTS` first.
 
 | Argument | Meaning |
 | :--- | :--- |
-| `--guest` | Run in **Guest Mode** (isolated ephemeral browser for someone else). |
-| `--incognito` | Launch the guest browser with `--incognito`. Implies `--guest` (incognito never applies to the host's own browser). |
-| `N` / `last N weeks` | Lookback window in weeks. Default: 4 weeks (28 days). |
+| `--guest` | Guest mode: isolated throwaway browser for someone else's accounts. |
+| `--incognito` | Launch the guest browser incognito. Implies `--guest`. |
+| `N` / `last N weeks` | Lookback in weeks. Default 4 (28 days, Northern's online limit). |
 
-Example: `/northern-delay-repay --guest --incognito last 3 weeks` → guest mode, incognito, 21-day lookback.
+## Rules (non-negotiable)
 
----
+1. **Never click the final "Submit claim".** Stop on Review; the human submits.
+2. **Never ask for, accept or store passwords, 2FA codes or bank details in chat.** People type them in the browser.
+3. **Never file a duplicate.** Any leg matching an existing claim (Phase 3) is skipped.
+4. **Guest mode only:**
+   * Drive the guest browser exclusively through `scripts/cdp.mjs --session "$GUEST_DIR"`. Never use Claude in Chrome, Gmail/Drive/Calendar connectors or any other connected tool: they act on the **host's** accounts.
+   * Keep guest data (JSON, PDFs, screenshots) inside `$GUEST_DIR`; never in the workspace, scratchpad or memory.
+   * If Gmail and the portal show different people, stop and ask. If the account looks like the host's own, say so before filling any claim.
+5. Only public journey details (stations, date, time) leave the browser, i.e. to the train-times lookup.
 
-## Claude Code Tooling
+## Working efficiently (tokens and noise)
 
-`SKILL_DIR` below means this skill's directory: `~/.claude/skills/northern-delay-repay` in Claude Code.
+* Use the bundled extractors; they return compact JSON. Do **not** `text`-dump Gmail, inboxes or whole pages, and only `snapshot` with a filter (e.g. `snapshot <tab> "next"`).
+* Write large JSON to a file (`> "$GUEST_DIR/bookings.json"`) and print only the fields you need.
+* Address tabs by **id prefix** from `tabs` (e.g. `453E`), not index.
+* Look up all legs in **one** `train-times.mjs` call (one request per route). Never loop calls or probe the site with curl: its search rate limit is strict and slow to reset.
+* Screenshots only when stuck; `text <tab> 3000` is usually enough to see where a form is.
+* Shell state does not persist between Bash calls: repeat the literal `GUEST_DIR` path each time; zsh does not word-split a command stored in a variable.
 
-### Self Mode → Claude in Chrome
-* Drive the user's own Chrome with the Claude in Chrome tools (load them via ToolSearch first). No `--remote-debugging-port` setup is needed.
-* The Gmail connector (`mcp__claude_ai_Gmail__search_threads` / `get_thread`) may be used to find booking emails faster, but attachments are still downloaded through the browser.
+## Tools
 
-### Guest Mode → `scripts/cdp.mjs` only
-Claude in Chrome drives the **host's** Chrome through an extension and cannot attach to the guest browser, so guest mode uses the bundled, dependency-free CDP driver (Node ≥ 22):
+**Self mode:** Claude in Chrome tools on the user's own Chrome (load via ToolSearch). Run an extractor
+by passing `(<file contents>)(<json arg>)` to its JavaScript tool in the relevant tab.
 
-```bash
-node ~/.claude/skills/northern-delay-repay/scripts/cdp.mjs --session "$GUEST_DIR" <command> [args]
-```
-
-Shell variables do not persist between Bash calls, so pass the literal `GUEST_DIR` path printed by `guest-browser.sh start` every time (do not store the command in a variable; zsh will not word-split it).
+**Guest mode:** `node SKILL_DIR/scripts/cdp.mjs --session "$GUEST_DIR" <command>`. It never focuses
+or raises the window, so the guest window can stay minimised while you work.
 
 | Command | Use |
 | :--- | :--- |
-| `tabs` | List tabs (`index`, `id`, `ctx`, title, url). `<tab>` below = index or id prefix. |
-| `new <url>` | Open a tab **inside the guest's context** (stays incognito; logins preserved). |
-| `goto <tab> <url>` | Navigate an existing tab and wait for load. |
-| `text <tab> [max]` | Read visible page text. |
-| `snapshot <tab> [filter]` | Numbered interactive elements. Refs reset on navigation, so re-snapshot after page changes. |
-| `click <tab> <ref\|css>` | Real mouse click. Add `--download` when the click downloads a file (**required**; a plain click does not save the file). |
-| `fill <tab> <ref\|css> <text>` / `press <tab> Enter` / `select <tab> <ref\|css> <value>` | Form input. |
-| `upload <tab> <ref\|css> <file>` | Attach the e-ticket PDF to a file input. |
-| `eval <tab> <js>` / `shot <tab> "$GUEST_DIR/shots/N.png"` | Escape hatches. Read screenshots with the Read tool. |
+| `tabs` | List tabs: index, **id**, ctx, title, url. |
+| `goto <tab> <url>` / `new <url>` | Navigate (hash-only changes return at once) / open a background tab in the guest context. |
+| `run <tab> <file.js> [json]` | Run an extractor; prints JSON. |
+| `snapshot <tab> <filter>` / `text <tab> [max]` | Find interactive elements (numbered refs) / read page text (default 6000 chars). |
+| `click <tab> <ref\|css> [--download]` | Real click. `--download` is **required** to save a file (it waits and prints the path). |
+| `fill` / `select` / `press` / `upload` | Form input (`upload <tab> <ref> <pdf>` for the ticket). |
+| `window <tab> min\|normal` | Minimise the guest window while working; restore it for the human. |
+| `eval` / `shot <tab> "$GUEST_DIR/shots/x.png"` | Escape hatches. |
 
-**Guest-mode guardrails (Claude Code):**
-* **Never** use Claude in Chrome, Gmail, Google Drive, Calendar or any other connected MCP tool in guest mode. They act on the **host's** accounts, not the guest's.
-* Keep all guest artefacts (PDFs, screenshots, notes) inside `$GUEST_DIR`; never write them to the workspace, scratchpad, or memory.
-* When looking up train running data on the web, send only public journey details (stations, date, times), never the guest's name, email, or booking references.
+| Script | Output |
+| :--- | :--- |
+| `scripts/extract/gmail-northern-bookings.js` (run in Gmail tab, arg `{"after":"YYYY/MM/DD"}`) | Every booking: `txId`, and per leg `dir, date, from, dep, to, arr, changes, interchanges, passengers, ticketType, railcard, pricePerTicket, utns[], pdfs[]`, plus `eticketThread`. |
+| `scripts/extract/northern-claim-history.js` (run in portal tab at `/en/claim-history`) | Every existing claim across all statuses and pages: `ref, date, dep, from, to, status, award, appeal`. |
+| `scripts/train-times.mjs FROM,TO,YYYY-MM-DD,HH:MM ...` (plain Node, no browser) | One JSON line per leg: `schedArr, actualArr, delayMins, cancelled, eligible`. |
 
----
+## Runbook
 
-## Workflow Architecture
+### 1. Browser ready
+* **Self:** confirm the user's Chrome has Gmail and `delayrepay.northernrailway.co.uk` signed in.
+* **Guest:** `SKILL_DIR/scripts/guest-browser.sh start [--incognito]` → note `GUEST_DIR`. It opens Gmail
+  and the portal in an isolated profile (password saving off).
+  **Pause:** ask the guest to sign in to both in that window (2FA included) and reply when done, then
+  end your turn. Afterwards, `tabs` must show a Gmail title containing an address and the portal's
+  "Account Summary". Then `window <tab> min`.
 
-```mermaid
-flowchart TD
-    A["Trigger: /northern-delay-repay [--guest] [weeks]"] --> M{"Session Mode?"}
-    M -- "Self (default)" --> B1["Phase 1: Connect Host Chrome (port 9222)"]
-    M -- "Guest (--guest)" --> B2["Phase 1: Launch Ephemeral Chrome (port 9223)"]
-    B2 --> B3["Pause: Guest Signs into Gmail & Northern Portal"]
-    B1 --> C["Phase 2: Email Discovery & E-Ticket PDF Download"]
-    B3 --> C
-    C --> D["Phase 3: Historical Punctuality & Delay Audit"]
-    D --> E{"Delay >= 15 min or Cancelled?"}
-    E -- No --> F["Mark Ineligible (<15 min)"]
-    E -- Yes --> G{"Within Statutory 28-Day Window?"}
-    G -- No --> H["Itemise as Discretionary Support Claim"]
-    G -- Yes --> I["Phase 4: Account Check & Populate Portal"]
-    I --> J["Upload E-Ticket PDF & Confirm Payout"]
-    J --> K["STOP at Review Screen for User Authorization"]
-    K --> L{"Guest Mode?"}
-    L -- No --> Z["Done"]
-    L -- Yes --> P5["Phase 5: Kill Guest Chrome PID & Wipe Temp Dir"]
+### 2. Bookings (one call)
+`after` = today − lookback − 7 days (tickets are often bought days ahead):
+```bash
+node SKILL_DIR/scripts/cdp.mjs --session "$GUEST_DIR" run <gmail-tab> SKILL_DIR/scripts/extract/gmail-northern-bookings.js '{"after":"2026/10/22"}' > "$GUEST_DIR/bookings.json"
 ```
+Keep legs whose `date` is inside the lookback. Notes:
+* `pricePerTicket` is per passenger. Every leg in these bookings is a separate single; a true Return
+  ticket shows `ticketType` containing "Return", and its fare is shared by both legs.
+* `parseError`, empty `utns` or empty `pdfs` → open that thread (`goto <tab> https://mail.google.com/mail/u/0/#inbox/<thread>`) and read just that email.
+* `warn` → over 50 results; narrow `after`.
 
----
+### 3. Existing claims (one call)
+```bash
+node SKILL_DIR/scripts/cdp.mjs --session "$GUEST_DIR" goto <portal-tab> https://delayrepay.northernrailway.co.uk/en/claim-history
+node SKILL_DIR/scripts/cdp.mjs --session "$GUEST_DIR" run <portal-tab> SKILL_DIR/scripts/extract/northern-claim-history.js
+```
+A leg is **already claimed** when a claim has the same `date` and `dep` and the same stations
+(case-insensitive). Status Approved / Cancelled / In Progress → skip it. Unsuccessful → do not re-file;
+mention that it can be appealed from that claim instead. Check `count` matches the total in `range`.
 
-## Northern Rail Scheme Specifications
+### 4. Delays (one call, no browser)
+```bash
+node SKILL_DIR/scripts/train-times.mjs "Burnage,Manchester Piccadilly,2026-10-29,08:18" "Manchester Piccadilly,Burnage,2026-10-29,17:36" ...
+```
+Source: Recent Train Times. It covers the full 28 days; Realtime Trains' free tier only goes back about a
+week. The script makes one request per distinct route (all dates at once), so pass every leg in a
+single call; the site blocks bursts of searches. `found:false` lists the route's real departures, so
+check the booked time. `error: HTTP 429` → do not retry in a loop; wait 15+ minutes and rerun only those
+legs. If it stays blocked, legs from the last ~7 days can be read from Realtime Trains service pages in
+the browser.
 
-* **Operating Company:** Northern Trains Limited (National Rail code: `NT`)
-* **Delay Repay Scheme:** **Delay Repay 15**
-  * **15 to 29 minutes delay:** 25% refund of a single ticket (or 12.5% of a return).
-  * **30 to 59 minutes delay:** 50% refund of a single ticket (or 25% of a return).
-  * **60 to 119 minutes delay:** 100% refund of a single ticket (or 50% of a return).
-  * **120+ minutes delay / Cancelled service:** 100% full refund (single or return if whole journey affected).
-* **Statutory Claim Deadline:** **28 calendar days** from the date of travel. *(The automated portal strictly disables dates prior to 28 days. Delays older than 28 days must be claimed via customer relations contact forms).*
-* **Official Delay Repay Portal:** `https://delayrepay.northernrailway.co.uk/en/`
+Delay Repay 15 (delay = actual − scheduled arrival at the leg's destination):
 
----
+| Delay | Single | Return (whole fare) |
+| :--- | :---: | :---: |
+| 15–29 min | 25% | 12.5% |
+| 30–59 min | 50% | 25% |
+| 60–119 min | 100% | 50% |
+| 120+ min / cancelled | 100% | 100% if the whole journey was affected |
 
-## Session Modes (`self` vs `guest`)
+Travel > 28 days ago → **Discretionary** (portal blocks the date; customer relations only).
+Present one table: date, leg, ticket, fare, scheduled/actual arrival, delay, status (eligible /
+not eligible / already claimed `ref` / discretionary), estimated award. If nothing is eligible, stop here
+and go to teardown.
 
-| Mode | Trigger Examples | CDP Port | Profile & Downloads |
-| :--- | :--- | :---: | :--- |
-| **`self` (default)** | `/northern-delay-repay [weeks]` | `9222` | User's active browser session & `$HOME/Downloads` |
-| **`guest`** | `/northern-delay-repay --guest [weeks]`, *"run for someone else"*, *"for a friend"*, *"guest mode"* | `9223` | Ephemeral `/tmp/northern-guest-XXXXXX/{profile,downloads}`, password manager disabled, wiped on completion |
+### 5. Fill claims (eligible, unclaimed legs only)
+1. **Ticket PDF:** in the e-ticket thread, `snapshot <gmail-tab> "Download attachment"` →
+   `click <gmail-tab> <ref> --download` for the leg's `pdfs` entry (one per passenger). Guest files land in
+   `$GUEST_DIR/downloads`; self mode uses `~/Downloads`.
+2. **Account check:** the portal header email must match the Gmail account from Phase 2 (or the
+   guest confirms). Otherwise stop.
+3. `goto <portal-tab> https://delayrepay.northernrailway.co.uk/en/make-claim`, then fill in order:
+   * **Journey:** date; stations; booked times; delay band (cancelled/abandoned → "120 minutes or more").
+     If you get "We couldn't find any journeys", use manual entry. If you get "The interchange station
+     you have entered is invalid", use `Number of changes: 0` with overall origin, destination, first
+     departure and final arrival.
+   * **Ticket:** type, e-ticket, `upload` the PDF, ticket number = the leg's UTN, price = `pricePerTicket`
+     (×passengers if the form asks for the total).
+   * **Compensation:** self → the user's usual method. Guest → ask which method; they type any bank
+     details themselves.
+4. Stop on **Review**. Guest mode: `window <tab> normal` so they can see it. Summarise and ask them to
+   submit. Repeat for each claim.
 
-### Why Disposable `--user-data-dir` Is Always Used (and `--incognito` Is an Add-on)
-
-1. **No host-profile interference:** Launching Chrome with a fresh `--user-data-dir` on port `9223` runs a completely separate browser process, so your own Chrome profile, cookies, and passwords on port `9222` are never touched (and Chrome 136+ blocks remote debugging on the default profile directory anyway).
-2. **Consistent CDP tab sessions:** In Chrome, incognito windows live in a separate `BrowserContext`. Many CDP/Playwright tools open new tabs in the default non-incognito context, which loses the guest's Gmail/Northern login cookies. A disposable `--user-data-dir` isolates everything from your personal Chrome while letting all tabs share the guest's session reliably until `rm -rf "$GUEST_DIR"` deletes it.
-3. **Optional `--incognito` flag:** If the user passes `--incognito` (for zero-disk cookie storage even during the run), run `scripts/guest-browser.sh start --incognito`. Chrome-launched incognito contexts cannot be addressed by CDP `Target.createTarget` or `Browser.setDownloadBehavior` (verified on Chrome 158). `cdp.mjs` works around both: `new` opens tabs from inside an existing incognito tab, and `click --download` sets per-page download routing to `$DOWNLOADS_DIR`. With other harnesses, reuse the pre-opened incognito tabs rather than creating default-context tabs.
-
----
-
-## Execution Runbook
-
-### Phase 1: Environment & Browser Readiness
-
-#### Self Mode (Default)
-1. Ensure the user's browser (Google Chrome or Chromium) is running with remote debugging enabled on port `9222`:
-   * **macOS:** `open -a "Google Chrome" --args --remote-debugging-port=9222`
-   * **Linux:** `google-chrome --remote-debugging-port=9222`
-   * **Windows:** `chrome.exe --remote-debugging-port=9222`
-   * *(Chrome 136+: Navigate to `chrome://inspect/#remote-debugging` and enable the remote debugging checkbox, or pass a non-default `--user-data-dir`).*
-2. Verify connectivity to `http://127.0.0.1:9222`.
-
-#### Guest Mode (`--guest`)
-1. Launch an isolated ephemeral Chrome session using the bundled helper script (relative to this skill directory):
-   * **Standard isolated profile (recommended):**
-     ```bash
-     ./scripts/guest-browser.sh start
-     ```
-   * **With `--incognito` (if explicitly requested):**
-     ```bash
-     ./scripts/guest-browser.sh start --incognito
-     ```
-   * Capture the printed `GUEST_DIR`, `DOWNLOADS_DIR`, `CDP_URL` (`http://127.0.0.1:9223`), and `PID`.
-   * *Manual fallback (if the script cannot be run, e.g. Windows):* Create a temporary folder with `profile` and `downloads` subdirectories, launch Chrome with `--user-data-dir="<GUEST_DIR>/profile" --remote-debugging-port=9223 --no-first-run --no-default-browser-check --disable-sync` (plus `--incognito` if requested) pointing to `https://mail.google.com` and `https://delayrepay.northernrailway.co.uk/en/`.
-2. Connect browser automation **strictly** to `CDP_URL` (`http://127.0.0.1:9223`). **Never** fall back to port `9222` or the host browser in guest mode. In Claude Code, that means `scripts/cdp.mjs --session "$GUEST_DIR"` exclusively.
-3. **Guest Login Gate (MANDATORY PAUSE):**
-   * The launcher pre-opens `https://mail.google.com` and `https://delayrepay.northernrailway.co.uk/en/`.
-   * **Stop and ask the guest** to sign into both their Gmail account and their Northern Delay Repay account directly inside the guest Chrome window (completing any 2FA prompts manually), and tell you when they are logged in. In Claude Code, end your turn here and wait for their reply.
-   * Then confirm with `cdp.mjs ... tabs` / `text` that both tabs show logged-in pages before continuing.
-   * **Never** ask for, accept, or store passwords or 2FA codes in chat.
-
----
-
-### Phase 2: Email Discovery & E-Ticket Extraction
-
-1. **Identify & Record Active Email Address:**
-   * Inspect the Gmail header/account menu and note the logged-in email address (used in Phase 4 to verify the Delay Repay portal account belongs to the same person).
-2. **Locate Booking Emails in the Active Email Session:**
-   * Search queries:
-     * `from:Northern "tickets attached"`
-     * `from:Northern "Your etickets"`
-     * `"booking confirmation" Northern`
-   * Default scope: Past 4 weeks (28 calendar days) unless a custom lookback is specified by the user.
-3. **Extract Key Journey Data:**
-   * Booking / Transaction Reference (e.g. 12-digit order ID)
-   * Official Ticket Number / UTN (e.g. 11-character alphanumeric code)
-   * Travel Date (`DD/MM/YYYY`)
-   * Origin Station & Destination Station
-   * Booked Departure & Scheduled Arrival times
-   * Ticket Type (Advance Single, Anytime Single, Off-Peak Return, etc.)
-   * Fare Paid (£)
-4. **Download Companion E-Ticket PDFs (CRITICAL):**
-   * Northern generates **two separate emails** for every booking:
-     1. An order confirmation / receipt (contains text: *"You'll receive another email with your e-tickets attached"*).
-     2. A companion ticket delivery email titled *"Your etickets to [Destination] [Date]"*.
-   * The companion email contains the actual barcoded `.pdf` e-tickets (e.g. `[Destination]_[Date].pdf`).
-   * **Download Path Isolation:**
-     * In **Self Mode**, download the PDF attachments into `$HOME/Downloads` or the workspace directory.
-     * In **Guest Mode**, click each attachment's download control with `cdp.mjs ... click <tab> <ref> --download`, which waits for completion and prints the saved path inside `$DOWNLOADS_DIR` (`$GUEST_DIR/downloads`). Verify with `guest-browser.sh status "$GUEST_DIR"` that the PDFs are there (never `$HOME/Downloads` or the workspace root).
-
----
-
-### Phase 3: Historical Punctuality & Delay Audit
-
-1. **Cross-reference Against Historical Running Data:**
-   * Query historical train tracking services (such as Realtime Trains, Recent Train Times, or Darwin / National Rail inquiry archives) for each booked service on that specific date.
-   * Determine the actual arrival time at the destination station or cancellation status.
-2. **Compute Delay Duration:**
-   * `Delay Minutes = Actual Arrival Time - Scheduled Arrival Time`.
-   * If the train was cancelled or line blocked: Mark as **Cancelled (100% refund)**.
-   * If `Delay Minutes >= 15`: Calculate compensation tier according to Delay Repay 15 rules.
-   * If `Delay Minutes < 15`: Mark as ineligible.
-3. **Check Statutory 28-Day Eligibility:**
-   * Compare `(Current Date - Travel Date)`.
-   * If `<= 28 days`: Mark as **Ready for automated portal submission**.
-   * If `> 28 days`: Mark as **Discretionary** (explain that the online portal disables the date, but customer support can review manually).
-4. **Present Findings:** Output a structured markdown table showing all analyzed journeys, delays, and compensation amounts before proceeding to portal submission.
-
----
-
-### Phase 4: Automated Portal Population
-
-For each eligible claim within the 28-day window:
-
-0. **Account Verification (`guest` mode CRITICAL):**
-   * Before filling any claim, inspect the logged-in user name/email shown on `delayrepay.northernrailway.co.uk`.
-   * Confirm it belongs to the guest (matches the Gmail address recorded in Phase 2 or is explicitly confirmed by the guest).
-   * If the portal is not logged into the guest's account or appears to be the host's account, **abort immediately** and ask the guest to sign into the right account in the guest browser.
-1. Navigate to `https://delayrepay.northernrailway.co.uk/en/make-claim` (guest mode: `cdp.mjs ... goto <northern-tab> <url>`, or `new <url>`, which stays in the incognito context).
-2. **Journey Step:**
-   * Select the travel date from the calendar.
-   * Enter Origin and Destination stations.
-   * **Handling Timetable Exceptions & Connections (CRITICAL):**
-     * When services are cancelled at short notice, Northern's automated timetable search may return *"We couldn't find any journeys between [times]"*.
-     * Use manual journey entry.
-     * **Workaround for Interchange Errors:** To avoid the *"The interchange station you have entered is invalid"* error on multi-leg journeys, select **`Number of changes: 0`** and enter the overall departure and destination stations with the initial departure time and final arrival time.
-   * Select the delay duration (choose `120 minutes or more` if the train was cancelled or journey abandoned).
-3. **Ticket Step:**
-   * Select ticket type (Single / Return, E-ticket/M-ticket).
-   * Upload the matching downloaded official e-ticket PDF from disk (`$DOWNLOADS_DIR` in guest mode, via `cdp.mjs ... upload <tab> <ref> <pdf>`).
-   * Fill in the Ticket Number and Ticket Price (£).
-4. **Compensation Step:**
-   * **Self Mode:** Select the user's default saved payment card, bank transfer, or preferred compensation method.
-   * **Guest Mode:** Do **not** assume a saved payment card exists. Inspect the available payout options on the page and ask the guest which method they want (or pause for them to enter their bank/payout details directly in the browser) before advancing to Review.
-5. **Review Step (Safety Boundary):**
-   * **MANDATORY SAFETY RULE:** **Always stop on the final "Review claim details" screen.**
-   * Do NOT click the final "Submit claim" button automatically.
-   * Present the populated summary to the user/guest and prompt them to perform the final one-click submission in the browser.
-
----
-
-### Phase 5: Ephemeral Teardown & Cleanup (`guest` mode only)
-
-1. Wait until the guest confirms they have submitted (or cancelled) all reviewed claims in the guest Chrome window.
-2. Run the cleanup script to terminate only the guest browser process and wipe its temporary directory:
-   ```bash
-   ./scripts/guest-browser.sh cleanup "$GUEST_DIR"
-   ```
-3. Verify no stray guest PDFs, screenshots, or tickets were accidentally saved in `$HOME/Downloads` or the workspace root; remove any stray guest files if found and confirm clean teardown to the user.
+### 6. Teardown (guest)
+After they confirm claims are submitted or abandoned:
+`SKILL_DIR/scripts/guest-browser.sh cleanup "$GUEST_DIR"` (kills only the guest Chrome and deletes its
+profile, cookies, JSON and PDFs). Then check that no guest files ended up in `~/Downloads` or the
+workspace.

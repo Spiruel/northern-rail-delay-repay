@@ -187,6 +187,11 @@ cmd_start() {
     "--no-first-run"
     "--no-default-browser-check"
     "--disable-sync"
+    # Keep pages rendering and timers running while the guest window is minimised or covered,
+    # so the agent can work without the window being brought to the front.
+    "--disable-backgrounding-occluded-windows"
+    "--disable-renderer-backgrounding"
+    "--disable-background-timer-throttling"
   )
   if (( incognito == 1 )); then
     chrome_args+=("--incognito")

@@ -6,17 +6,21 @@
 // through an extension and cannot attach to a separate CDP port, so guest mode uses
 // this script instead. New tabs are always created in the same browser context as the
 // existing guest tabs, so an --incognito session stays incognito and keeps its logins.
+// Nothing here focuses or raises the window (no Target.activateTarget), so the guest window can
+// sit minimised (`window <tab> min`) while the agent works.
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 
 const USAGE = `Usage: cdp.mjs (--session GUEST_DIR | --port PORT [--downloads DIR]) <command> [args]
 
-Commands (<tab> = tab id prefix or index from \`tabs\`):
+Commands (<tab> = tab id prefix from \`tabs\`; prefer ids over indices):
   tabs                              List open page tabs
-  new <url>                         Open a tab in the guest's browser context (stays incognito)
-  goto <tab> <url>                  Navigate and wait for load
-  text <tab> [maxChars=20000]       Visible text of the page
+  new <url>                         Open a background tab in the guest's browser context (stays incognito)
+  goto <tab> <url>                  Navigate and wait for load (hash-only changes return immediately)
+  text <tab> [maxChars=6000]        Visible text of the page
+  run <tab> <file.js> [json]        Evaluate a file containing \`async (arg) => {...}\` with arg=json; print JSON
+  window <tab> <min|normal>         Minimise or restore the guest window (work continues while minimised)
   snapshot <tab> [filter]           Numbered list of interactive elements (refs for click/fill)
   click <tab> <ref|css> [--download] Real mouse click; --download waits for a download to finish
   fill <tab> <ref|css> <text>       Clear the field and type text
@@ -71,15 +75,23 @@ const send = (method, params = {}, sessionId) => new Promise((ok, fail) => {
   pending.set(id, { ok, fail, method });
   ws.send(JSON.stringify({ id, method, params, ...(sessionId && { sessionId }) }));
 });
-const waitFor = (pred, ms, what) => new Promise((ok, fail) => {
-  const l = m => { if (pred(m)) { clearTimeout(t); listeners.delete(l); ok(m); } };
-  const t = setTimeout(() => { listeners.delete(l); fail(new Error(`Timed out after ${ms / 1000}s waiting for ${what}`)); }, ms);
-  listeners.add(l);
-});
+const waitFor = (pred, ms, what) => {
+  const p = new Promise((ok, fail) => {
+    const l = m => { if (pred(m)) { clearTimeout(t); listeners.delete(l); ok(m); } };
+    // unref: an abandoned wait (e.g. a load event that never comes) must not keep the process alive.
+    const t = setTimeout(() => { listeners.delete(l); fail(new Error(`Timed out after ${ms / 1000}s waiting for ${what}`)); }, ms);
+    t.unref();
+    listeners.add(l);
+  });
+  p.catch(() => {}); // callers that await still see the rejection
+  return p;
+};
 
 async function pages() {
   const { targetInfos } = await send('Target.getTargets');
-  return targetInfos.filter(t => t.type === 'page' && !t.url.startsWith('devtools://') && !t.url.startsWith('chrome-extension://'));
+  // Sort by id: Chrome reorders getTargets on activation, so raw order would make indices drift.
+  return targetInfos.filter(t => t.type === 'page' && !t.url.startsWith('devtools://') && !t.url.startsWith('chrome-extension://'))
+    .sort((a, b) => a.targetId.localeCompare(b.targetId));
 }
 async function findTab(handle) {
   const ps = await pages();
@@ -91,7 +103,6 @@ async function findTab(handle) {
 async function attach(handle) {
   const t = await findTab(handle);
   const { sessionId } = await send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
-  await send('Target.activateTarget', { targetId: t.targetId });
   return { t, s: sessionId };
 }
 async function evaluate(s, expression) {
@@ -174,8 +185,13 @@ try {
       const [url] = args; if (!url) die('new <url>');
       const existing = await pages();
       if (!existing.length) die('No existing guest tab to inherit a browser context from.');
-      // Target.createTarget cannot address a Chrome-launched --incognito context, so open the
-      // tab from inside an existing guest tab: page-initiated tabs inherit its context.
+      const browserContextId = existing[0].browserContextId;
+      try {
+        const { targetId } = await send('Target.createTarget', { url, browserContextId, background: true });
+        console.log(`${targetId.slice(0, 8)}\tctx=${browserContextId.slice(0, 8)}\t${url}`);
+        break;
+      } catch { /* Chrome-launched --incognito context is not addressable by id: fall through */ }
+      // Open the tab from inside an existing guest tab instead: page-initiated tabs inherit its context.
       await send('Target.setDiscoverTargets', { discover: true });
       const created = waitFor(m => m.method === 'Target.targetCreated' && m.params.targetInfo.type === 'page'
         && !existing.some(p => p.targetId === m.params.targetInfo.targetId), 10000, 'new tab');
@@ -192,15 +208,32 @@ try {
       const loaded = waitFor(m => m.sessionId === s && m.method === 'Page.loadEventFired', 30000, 'page load');
       const r = await send('Page.navigate', { url }, s);
       if (r.errorText) die(r.errorText);
-      await loaded.catch(e => console.error(`Warning: ${e.message}`));
+      // Same-document navigations (e.g. Gmail #hash routes) have no loaderId and fire no load event.
+      if (r.loaderId) await loaded.catch(e => console.error(`Warning: ${e.message}`));
+      else await new Promise(ok => setTimeout(ok, 1500));
       console.log(await evaluate(s, 'location.href + "\\n" + document.title'));
       break;
     }
     case 'text': {
       const { s } = await attach(args[0] ?? die('text <tab>'));
-      const max = Number(args[1] || 20000);
+      const max = Number(args[1] || 6000);
       const txt = await evaluate(s, 'document.body ? document.body.innerText : ""');
       console.log(txt.length > max ? txt.slice(0, max) + `\n…[truncated ${txt.length - max} chars]` : txt);
+      break;
+    }
+    case 'run': {
+      const [h, file, json] = args; if (!file) die('run <tab> <file.js> [json]');
+      const { s } = await attach(h);
+      const src = readFileSync(resolve(file), 'utf8').trim().replace(/;$/, '');
+      console.log(JSON.stringify(await evaluate(s, `(${src})(${json ?? 'null'})`)));
+      break;
+    }
+    case 'window': {
+      const [h, state] = args; if (!['min', 'normal'].includes(state)) die('window <tab> <min|normal>');
+      const t = await findTab(h);
+      const { windowId } = await send('Browser.getWindowForTarget', { targetId: t.targetId });
+      await send('Browser.setWindowBounds', { windowId, bounds: { windowState: state === 'min' ? 'minimized' : 'normal' } });
+      console.log(`window ${windowId} ${state}`);
       break;
     }
     case 'snapshot': {
