@@ -235,6 +235,7 @@ cmd_start() {
   printf 'CDP_URL=http://127.0.0.1:%s\n' "$port"
   printf 'INCOGNITO=%s\n' "$incognito_bool"
   printf 'PID=%s\n' "$pid"
+  printf 'DRIVER_CMD="node %s/cdp.mjs --session %s"\n' "$SCRIPT_DIR" "$guest_dir"
   printf 'CLEANUP_CMD="%s cleanup %s"\n' "$SCRIPT_PATH" "$guest_dir"
 }
 

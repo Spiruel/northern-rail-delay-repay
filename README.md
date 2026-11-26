@@ -5,7 +5,7 @@ An automated agentic skill that audits email ticket receipts, cross-references h
 Compatible with **Google Antigravity**, **Claude Code**, **Codex**, and modern AI agent harnesses.
 
 ```text
-/northern-delay-repay [--guest] [weeks]
+/northern-delay-repay [--guest] [--incognito] [weeks]
 ```
 
 ---
@@ -26,7 +26,7 @@ Compatible with **Google Antigravity**, **Claude Code**, **Codex**, and modern A
 | Platform | Trigger Command | Browser Tooling | Installation Directory |
 | :--- | :--- | :--- | :--- |
 | **Google Antigravity (AGY)** | `/northern-delay-repay` | `browser` subagent (CDP / port `9222` self, `9223` guest) | `~/.gemini/config/skills/northern-delay-repay/` |
-| **Claude Code** | `/northern-delay-repay` | Puppeteer / Chrome MCP / Playwright | `~/.claude/skills/northern-delay-repay/` |
+| **Claude Code** | `/northern-delay-repay` | Claude in Chrome (self) / bundled `scripts/cdp.mjs` CDP driver (guest) | `~/.claude/skills/northern-delay-repay/` |
 | **Codex / Generic Agent** | Skill prompt / Natural language | Headless browser / Playwright / CDP | Project `.agents/skills/northern-delay-repay/` |
 
 ---
@@ -57,6 +57,14 @@ flowchart TD
 ---
 
 ## Installation
+
+### Claude Code
+
+```bash
+git clone https://github.com/Spiruel/northern-rail-delay-repay.git ~/.claude/skills/northern-delay-repay
+```
+
+Guest mode needs Node.js ≥ 22 (for the dependency-free `scripts/cdp.mjs` driver) and Google Chrome / Chromium.
 
 ### Direct Clone or Symlink (Recommended)
 
@@ -132,6 +140,10 @@ Run temporarily for someone else in Guest Mode:
 or:
 ```text
 /northern-delay-repay --guest last 3 weeks
+```
+or in an incognito guest window (`--incognito` implies `--guest`):
+```text
+/northern-delay-repay --guest --incognito
 ```
 
 ---
