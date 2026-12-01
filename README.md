@@ -112,7 +112,3 @@ Guest mode lets someone else run claims on your machine without touching your lo
 - **No credentials in chat:** Logins, 2FA codes, and bank details are entered directly in the browser.
 - **Guest isolation and cleanup:** Guest sessions use a `chmod 700` temp directory (`/tmp/northern-guest-XXXXXX`), disable Chrome's password manager (`credentials_enable_service: false`), isolate downloads to `$GUEST_DIR/downloads`, verify the portal account before filling, and delete everything via `scripts/guest-browser.sh cleanup`.
 - **Minimal external traffic:** Only public journey details (stations, date, scheduled time) leave the browser to look up train times.
-
-## License
-
-Private / Proprietary. For personal and team use.
